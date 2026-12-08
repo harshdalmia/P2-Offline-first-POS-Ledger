@@ -6,7 +6,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from psycopg_pool import PoolTimeout
 
-from . import db
+from . import db, ingest
 from .config import settings
 
 
@@ -44,6 +44,16 @@ async def _statement_timeout(_req: Request, _exc: Exception):
 @app.exception_handler(PoolTimeout)
 async def _db_unavailable(_req: Request, _exc: Exception):
     return _retry_later("database_unavailable")
+
+
+@app.post("/batches")
+def post_batch(batch: ingest.Batch):
+    if len(batch.events) > settings.batch_max_events:
+        return JSONResponse(
+            status_code=413,
+            content={"error": "batch_too_large", "max_events": settings.batch_max_events},
+        )
+    return {"replica": settings.replica_id, "results": ingest.ingest_batch(batch.events)}
 
 
 @app.get("/health")

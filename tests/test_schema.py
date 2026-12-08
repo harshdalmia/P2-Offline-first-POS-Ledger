@@ -147,13 +147,6 @@ def test_net_sales_is_always_sales_minus_returns_minus_voids(conn):
 
 # ---------- connection timeouts ----------
 
-@pytest.fixture(scope="module")
-def app_pool():
-    db.pool.open(wait=True)
-    yield db.pool
-    db.pool.close()
-
-
 def test_app_connections_carry_the_three_timeouts(app_pool):
     with db.transaction() as c:
         got = {

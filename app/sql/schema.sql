@@ -37,7 +37,7 @@ CREATE TABLE applications (
     adjustment_of  date,                  -- the original (closed) day, when booked as an adjustment
     kind           text        NOT NULL CHECK (kind IN ('sale', 'return', 'void', 'giftcard_tender')),
     amount         bigint      NOT NULL CHECK (amount >= 0),  -- 0 for an event recorded with no effect
-    note           text,                  -- e.g. duplicate_void, unmatched_return, clock_corrected
+    note           text,                  -- duplicate_void, unmatched_return, ...
     applied_at     timestamptz NOT NULL
 );
 CREATE INDEX applications_store_day ON applications (store_id, day);
@@ -78,10 +78,20 @@ CREATE TRIGGER applications_no_truncate
 -- One lockable row per sale ID. Ingest upserts and locks it (sorted) for a sale and
 -- for every return, void or redemption that references it, so a sale and its
 -- references are serialised even when they arrive at different stores.
+-- It also holds what returns and voids need to know about the sale.
 CREATE TABLE sale_keys (
-    sale_id   text    PRIMARY KEY,
-    arrived   boolean NOT NULL DEFAULT false   -- the sale event itself has been applied
+    sale_id    text    PRIMARY KEY,
+    arrived    boolean NOT NULL DEFAULT false,  -- the sale event itself has been applied
+    store_id   text,                            -- the sale's store, day and amount, once arrived
+    day        date,
+    amount     bigint,
+    voided     boolean NOT NULL DEFAULT false,  -- a void has cancelled the sale (only the first counts)
+    returned   bigint  NOT NULL DEFAULT 0,      -- sum of applied returns against the sale
+    -- Flag for finance. Depends only on the final set of events, never on arrival order.
+    exception  boolean GENERATED ALWAYS AS
+                   (arrived AND ((voided AND returned > 0) OR returned > amount)) STORED
 );
+CREATE INDEX sale_keys_exception ON sale_keys (sale_id) WHERE exception;
 
 -- Returns and voids waiting for their sale. Deleted when released or expired.
 CREATE TABLE parked (
