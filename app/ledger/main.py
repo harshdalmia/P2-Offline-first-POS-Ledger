@@ -1,8 +1,10 @@
 """FastAPI app and routes only. Business logic lives in the other modules."""
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+import psycopg
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from psycopg_pool import PoolTimeout
 
 from . import db
 from .config import settings
@@ -16,6 +18,32 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="POS ledger", lifespan=lifespan)
+
+
+def _retry_later(reason: str) -> JSONResponse:
+    # Nothing was committed: the transaction rolled back. The terminal keeps its
+    # events and retries; idempotent ingest makes the retry safe.
+    return JSONResponse(
+        status_code=503,
+        headers={"Retry-After": "1"},
+        content={"error": reason, "replica": settings.replica_id},
+    )
+
+
+@app.exception_handler(psycopg.errors.LockNotAvailable)
+async def _lock_timeout(_req: Request, _exc: Exception):
+    return _retry_later("lock_timeout")
+
+
+@app.exception_handler(psycopg.errors.QueryCanceled)
+async def _statement_timeout(_req: Request, _exc: Exception):
+    return _retry_later("statement_timeout")
+
+
+@app.exception_handler(psycopg.OperationalError)
+@app.exception_handler(PoolTimeout)
+async def _db_unavailable(_req: Request, _exc: Exception):
+    return _retry_later("database_unavailable")
 
 
 @app.get("/health")

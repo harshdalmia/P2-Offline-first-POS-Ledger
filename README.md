@@ -60,12 +60,22 @@ nginx/        load balancer config
 
 **Works now**
 - `docker compose up` starts Postgres (with a health check), two app replicas and nginx.
+  The schema in `app/sql/schema.sql` is applied automatically on first start.
 - `GET /health` on every replica checks the database and reports which replica answered.
   It returns 503 if the database cannot be reached.
 - Settings come from environment variables (see `app/ledger/config.py`).
+- The database protects itself:
+  - `events` and `applications` are append-only (UPDATE, DELETE and TRUNCATE are rejected by triggers).
+  - a closed day's `net_sales` can never differ from its frozen `closed_total`.
+  - a closed `store_days` row cannot be reopened or changed.
+- Every app connection carries `idle_in_transaction_session_timeout=10s`,
+  `statement_timeout=5s` and `lock_timeout=3s`. Lock or statement timeouts and an
+  unreachable database become `503` with `Retry-After`.
+
+**Schema changes**: the schema is loaded only into an empty database volume. After
+changing `schema.sql`, run `docker compose down -v` (or `make reset`) and start again.
 
 **Not built yet**
-- Schema and database safety (Step 1)
 - Ingest with duplicate handling (Step 2)
 - Returns, voids and parking (Step 3)
 - Business day, day close, adjustments and expiry (Step 4)
@@ -96,3 +106,43 @@ settings from the environment, Makefile.
 **Tested** (`tests/test_health.py`)
 - Health through nginx returns 200 with `db: ok`.
 - 20 requests through nginx reach both `app1` and `app2`.
+
+### Step 1: Schema and database safety
+
+**Built**: every table in the design's data model (`app/sql/schema.sql`), database
+guards, the pool with timeouts, the `transaction()` helper, and the 503 mapping.
+
+**Decisions**
+- **Guards live in the database, not only in Python.** Triggers keep `events` and
+  `applications` append-only, including against `TRUNCATE`, so a bug in any code
+  path cannot rewrite history.
+- **`net_sales` is a generated column** (`sales - returns - voids`), so it can never
+  disagree with its parts.
+- **Closed-day guard compares with the frozen value.** It does not simply reject
+  every write. A closed day's `net_sales` must always equal
+  `store_days.closed_total`, which rejects any change after close but still lets a
+  full rebuild delete and refill the same value. The trigger runs AFTER the write,
+  because generated columns are computed only after BEFORE triggers.
+- **Gift-card tender is outside the frozen total.** It is tender, not sales, as the
+  design says.
+- **Flags are columns, not a new table.** The design's data model has no flags
+  table, so each flag lives on the row it describes: `applications.note`
+  (`duplicate_void`, `unmatched_return`) and `cards.overspend`. Later steps add
+  sale-level exception flags to `sale_keys`.
+- **Timeouts are set as connection startup options.** Every pooled connection has
+  them from the first statement, and nothing can forget to set them.
+- **Tests never reset the database.** The log rejects TRUNCATE, so each test uses its
+  own unique store, sale and event IDs.
+
+**Tested** (`tests/test_schema.py`)
+- UPDATE, DELETE and TRUNCATE on `events` and `applications` fail, and the row is unchanged.
+- On a closed day, changing sales, returns or voids fails. Deleting the row and
+  re-inserting a different total fails. Delete-and-refill with the same total succeeds.
+  Changing gift-card tender is allowed.
+- A closed `store_days` row cannot be reopened, changed or deleted.
+- App connections report the three timeouts (`10s`, `5s`, `3s`).
+- While another session holds a row lock, an app transaction gives up after about 3 s
+  with `LockNotAvailable`, and the API turns that into `503` with `Retry-After: 1`.
+- A connection that stays idle inside a transaction while holding a lock is killed
+  after 10 s. The lock is free again and its uncommitted write is rolled back. This
+  simulates a frozen replica.

@@ -9,6 +9,8 @@ services:
       - "55432:5432"   # exposed so tests and the harness can inspect the database
     volumes:
       - pgdata:/var/lib/postgresql/data
+      # Applied automatically on first start (empty volume). `docker compose down -v` resets it.
+      - ./app/sql/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ledger -d ledger"]
       interval: 2s
