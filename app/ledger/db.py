@@ -23,11 +23,15 @@ CONNECTION_OPTIONS = (
 
 pool = ConnectionPool(
     settings.database_url,
-    kwargs={"options": CONNECTION_OPTIONS},
+    # application_name shows in pg_stat_activity which replica owns each backend.
+    kwargs={"options": CONNECTION_OPTIONS, "application_name": settings.replica_id},
     min_size=1,
     max_size=10,
     open=False,
-    timeout=5,  # seconds to wait for a free connection
+    timeout=5,  # seconds to wait for a free connection; then the request gets 503
+    # Test each connection before lending it, so a connection broken by a database
+    # restart or an idle-transaction kill is replaced instead of failing a request.
+    check=ConnectionPool.check_connection,
 )
 
 

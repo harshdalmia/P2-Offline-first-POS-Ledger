@@ -1,3 +1,17 @@
+x-app: &app
+  build: ./app
+  environment: &app_env
+    DATABASE_URL: postgresql://ledger:ledger@postgres:5432/ledger
+    CLOCK_MODE: ${CLOCK_MODE:-real}
+  depends_on:
+    postgres:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
+    interval: 3s
+    timeout: 3s
+    retries: 20
+
 services:
   postgres:
     image: postgres:16
@@ -17,26 +31,23 @@ services:
       timeout: 3s
       retries: 30
 
-  app1: &app
-    build: ./app
-    environment: &app_env
+  # Two identical replicas. Each is also reachable directly (18081, 18082), so chaos
+  # tests can aim at one replica and keep talking to the other while one is frozen.
+  app1:
+    <<: *app
+    environment:
+      <<: *app_env
       REPLICA_ID: app1
-      DATABASE_URL: postgresql://ledger:ledger@postgres:5432/ledger
-      CLOCK_MODE: ${CLOCK_MODE:-real}
-    depends_on:
-      postgres:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
-      interval: 3s
-      timeout: 3s
-      retries: 20
+    ports:
+      - "18081:8000"
 
   app2:
     <<: *app
     environment:
       <<: *app_env
       REPLICA_ID: app2
+    ports:
+      - "18082:8000"
 
   nginx:
     image: nginx:1.27
