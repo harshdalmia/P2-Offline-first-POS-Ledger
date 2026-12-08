@@ -6,7 +6,7 @@ from datetime import date, datetime
 import httpx
 import pytest
 
-from conftest import post_batch, run_concurrently, sale, store_totals, uid
+from conftest import post_batch, run_concurrently, sale, set_clock, store_totals, uid
 from ledger.booking import business_day
 
 
@@ -163,10 +163,10 @@ def test_business_day_uses_ist_and_the_0200_cutoff(occurred_at, expected):
 
 def test_sales_land_on_their_business_day(conn):
     store = uid("store")
-    post_batch([
-        sale(uid("s"), store, 100, "2026-01-06T01:30:00+05:30"),
-        sale(uid("s"), store, 200, "2026-01-06T02:30:00+05:30"),
-    ])
+    set_clock("2026-01-06T01:45:00+05:30")
+    post_batch([sale(uid("s"), store, 100, "2026-01-06T01:30:00+05:30")])
+    set_clock("2026-01-06T02:45:00+05:30")
+    post_batch([sale(uid("s"), store, 200, "2026-01-06T02:30:00+05:30")])
     assert store_totals(conn, store) == {
         "2026-01-05": (100, 0, 0, 100),
         "2026-01-06": (200, 0, 0, 200),

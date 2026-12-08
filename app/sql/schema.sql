@@ -37,7 +37,7 @@ CREATE TABLE applications (
     adjustment_of  date,                  -- the original (closed) day, when booked as an adjustment
     kind           text        NOT NULL CHECK (kind IN ('sale', 'return', 'void', 'giftcard_tender')),
     amount         bigint      NOT NULL CHECK (amount >= 0),  -- 0 for an event recorded with no effect
-    note           text,                  -- duplicate_void, unmatched_return, ...
+    note           text,                  -- duplicate_void, unmatched_return, clock_corrected
     applied_at     timestamptz NOT NULL
 );
 CREATE INDEX applications_store_day ON applications (store_id, day);
@@ -124,6 +124,8 @@ BEGIN
     END IF;
     RETURN NEW;
 END $$;
+CREATE INDEX store_days_open ON store_days (day) WHERE status = 'open';
+
 CREATE TRIGGER store_days_closed_guard
     BEFORE UPDATE OR DELETE ON store_days
     FOR EACH ROW EXECUTE FUNCTION store_days_frozen();
@@ -213,3 +215,14 @@ CREATE TABLE loyalty_entries (
     created_at  timestamptz NOT NULL
 );
 CREATE INDEX loyalty_entries_account ON loyalty_entries (account_id);
+
+-- ===================================================================
+-- Test support: used only when CLOCK_MODE=test
+-- ===================================================================
+
+-- The shared "now" for both replicas in test mode. One row, moved by the harness.
+CREATE TABLE test_clock (
+    id   boolean     PRIMARY KEY DEFAULT true CHECK (id),
+    now  timestamptz NOT NULL
+);
+INSERT INTO test_clock (now) VALUES ('2026-01-05 23:00:00+05:30');

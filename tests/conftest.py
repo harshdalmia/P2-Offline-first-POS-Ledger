@@ -1,4 +1,6 @@
-"""Tests run against the stack started by `docker compose up`.
+"""Tests run against the stack started with the shared test clock:
+
+    CLOCK_MODE=test docker compose up -d --build --wait
 
 Tests never reset the database (the event log is append-only, even against
 TRUNCATE). Each test uses its own unique IDs instead, so tests are independent
@@ -6,6 +8,7 @@ and can run against a database that already holds data.
 """
 import os
 import threading
+import time
 import uuid
 
 import httpx
@@ -16,13 +19,43 @@ BASE_URL = os.environ.get("LEDGER_URL", "http://127.0.0.1:18080")
 DATABASE_URL = os.environ.get(
     "TEST_DATABASE_URL", "postgresql://ledger:ledger@127.0.0.1:55432/ledger"
 )
-# In-process tests import the app package; point its settings at the same database.
+# In-process tests import the app package; point it at the same database and clock.
 os.environ.setdefault("DATABASE_URL", DATABASE_URL)
+os.environ.setdefault("CLOCK_MODE", "test")
+
+# Every test starts at this time: Monday 2026-01-05, 23:00 IST (business day 2026-01-05).
+BASE_TIME = "2026-01-05T23:00:00+05:30"
 
 
 # One shared client: creating an httpx client per request costs ~1 s on Windows
 # (it builds a new SSL context). httpx.Client is safe to share between threads.
 http = httpx.Client(timeout=30)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def stack_in_test_mode():
+    health = http.get(f"{BASE_URL}/health").json()
+    if health.get("clock") != "test":
+        pytest.exit("Start the stack with CLOCK_MODE=test (see README: How to test).", returncode=2)
+
+
+@pytest.fixture(autouse=True)
+def base_clock():
+    set_clock(BASE_TIME)
+
+
+def set_clock(iso: str) -> None:
+    r = http.post(f"{BASE_URL}/test/clock", json={"now": iso})
+    assert r.status_code == 200, r.text
+
+
+def wait_until(check, timeout: float = 10.0) -> None:
+    """Poll until check() is truthy; the background jobs run every second."""
+    deadline = time.monotonic() + timeout
+    while not check():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not reached in time")
+        time.sleep(0.2)
 
 
 def uid(prefix: str) -> str:

@@ -40,6 +40,12 @@ def acquire(
     _lock_stores(conn, stores_for(conn))
 
 
+def lock_rebuild_exclusive(conn: psycopg.Connection) -> None:
+    """Lock 1 in exclusive mode: waits for in-flight writes to commit and holds new ones
+    back until the rebuild commits. Takes no other lock, so it cannot deadlock."""
+    conn.execute("SELECT pg_advisory_xact_lock(%s, 0)", (REBUILD_NS,))
+
+
 def _ensure_sale_keys(conn: psycopg.Connection, sale_ids: list[str]) -> None:
     if sale_ids:
         conn.execute(

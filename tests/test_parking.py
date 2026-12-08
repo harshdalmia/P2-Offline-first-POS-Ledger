@@ -4,12 +4,12 @@ import time
 
 import pytest
 
-from conftest import post_batch, ret, run_concurrently, run_together, sale, store_totals, uid, void
+from conftest import post_batch, ret, run_concurrently, run_together, sale, set_clock, store_totals, uid, void
 from ledger import booking, ingest, locks
 from ledger.ingest import Event
 
 DAY1 = "2026-01-05T12:00:00+05:30"
-DAY2 = "2026-01-06T15:00:00+05:30"
+LATER = "2026-01-05T15:00:00+05:30"
 
 
 def sale_flags(conn, sale_id: str) -> tuple:
@@ -68,15 +68,23 @@ def test_return_and_sale_in_the_same_batch_apply_together(conn):
 
 
 def test_return_books_on_its_own_store_and_day_void_on_the_sales(conn):
+    """Sales on Monday at store A; on Tuesday store B takes a return for one and a
+    void for the other. The return counts on B's Tuesday. The void cancels the sale on
+    A's Monday, which is closed by then, so it becomes an adjustment on A's Tuesday."""
     a, b = uid("storeA"), uid("storeB")
     s1, s2 = uid("s"), uid("s")
-    post_batch([
-        ret(uid("r"), b, s1, 300, DAY2),        # cross-store return, next day, before its sale
-        void(uid("v"), b, s2, DAY2),            # cross-store void, next day, before its sale
-    ])
     post_batch([sale(s1, a, 1000, DAY1), sale(s2, a, 500, DAY1)])
-    assert store_totals(conn, a) == {"2026-01-05": (1500, 0, 500, 1000)}
+    set_clock("2026-01-06T16:00:00+05:30")
+    post_batch([
+        ret(uid("r"), b, s1, 300, "2026-01-06T15:00:00+05:30"),
+        void(uid("v"), b, s2, "2026-01-06T15:30:00+05:30"),
+    ])
+    assert store_totals(conn, a) == {"2026-01-05": (1500, 0, 0, 1500), "2026-01-06": (0, 0, 500, -500)}
     assert store_totals(conn, b) == {"2026-01-06": (0, 300, 0, -300)}
+    assert conn.execute(
+        "SELECT store_id, day::text, adjustment_of::text FROM applications WHERE kind = 'void' AND event_id IN "
+        "(SELECT event_id FROM events WHERE ref_sale = %s)", (s2,)
+    ).fetchone() == (a, "2026-01-06", "2026-01-05")
 
 
 @pytest.mark.parametrize("change", [
@@ -111,8 +119,8 @@ def test_sale_two_returns_two_voids_all_120_orders_give_the_same_result(conn):
         store, s = uid("store"), uid("s")
         events = [
             sale(s, store, 1000, DAY1),
-            ret(uid("r"), store, s, 200, DAY2),
-            ret(uid("r"), store, s, 300, DAY2),
+            ret(uid("r"), store, s, 200, LATER),
+            ret(uid("r"), store, s, 300, LATER),
             void(uid("v"), store, s, DAY1),
             void(uid("v"), store, s, DAY1),
         ]
@@ -120,7 +128,7 @@ def test_sale_two_returns_two_voids_all_120_orders_give_the_same_result(conn):
         outcomes.add((tuple(sorted(totals.items())), flags, tuple(voids), parked))
 
     assert outcomes == {(
-        (("2026-01-05", (1000, 0, 1000, 0)), ("2026-01-06", (0, 500, 0, -500))),
+        (("2026-01-05", (1000, 500, 1000, -500)),),
         (True, True, 500, True),                       # arrived, voided, returned, exception
         (("void", 0, "duplicate_void"), ("void", 1000, None)),
         0,
@@ -174,9 +182,9 @@ def race_in_process(conn, monkeypatch, pairs: int) -> list[str]:
     store locks do not queue the pairs behind each other."""
     real_post = booking.post
 
-    def slow_post(c, effects):
+    def slow_post(*args):
         time.sleep(0.2)
-        real_post(c, effects)
+        real_post(*args)
 
     monkeypatch.setattr(booking, "post", slow_post)
     sale_ids = []

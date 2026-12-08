@@ -22,6 +22,7 @@ class Settings:
     day_cutoff_hour: int         # the business day closes at 02:00 local time
     future_skew_minutes: int     # only timestamps further in the future are corrected
     park_expiry_hours: int       # a parked return becomes an unmatched refund after this
+    job_interval_seconds: float  # how often each replica runs day close and expiry
     # Gift cards
     gc_overspend_limit_h: int    # H, in minor units
     gc_lease_stores: int
@@ -50,6 +51,7 @@ def load() -> Settings:
         day_cutoff_hour=_int("DAY_CUTOFF_HOUR", 2),
         future_skew_minutes=_int("FUTURE_SKEW_MINUTES", 5),
         park_expiry_hours=_int("PARK_EXPIRY_HOURS", 48),
+        job_interval_seconds=float(os.environ.get("JOB_INTERVAL_SECONDS", 1)),
         gc_overspend_limit_h=_int("GC_OVERSPEND_LIMIT_H", 2_500),
         gc_lease_stores=_int("GC_LEASE_STORES", 3),
         gc_escrow=_int("GC_ESCROW", 0),

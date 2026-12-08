@@ -12,6 +12,23 @@ from ledger import db
 from ledger.main import app
 
 
+@pytest.fixture
+def scratch():
+    """A connection whose writes are all rolled back at the end of the test. These tests
+    insert raw rows (bypassing ingest) to attack the guards; rolling back keeps those
+    rows out of the read models that the rebuild check compares."""
+    with psycopg.connect(DATABASE_URL) as c:
+        with c.transaction(force_rollback=True):
+            yield c
+
+
+def fails(conn, error, match: str, statement: str, params=()) -> None:
+    """Run a statement that must fail, inside a savepoint so the test can continue."""
+    with pytest.raises(error, match=match):
+        with conn.transaction():
+            conn.execute(statement, params)
+
+
 def insert_event(conn, event_id: str, store_id: str = "store-1") -> None:
     conn.execute(
         """INSERT INTO events (event_id, type, source, store_id, occurred_at, received_at,
@@ -35,12 +52,11 @@ def insert_application(conn, event_id: str) -> None:
     "UPDATE events SET amount = 1 WHERE event_id = %s",
     "DELETE FROM events WHERE event_id = %s",
 ])
-def test_events_reject_update_and_delete(conn, statement):
+def test_events_reject_update_and_delete(scratch, statement):
     eid = uid("e")
-    insert_event(conn, eid)
-    with pytest.raises(psycopg.errors.RestrictViolation, match="append-only"):
-        conn.execute(statement, (eid,))
-    row = conn.execute("SELECT amount FROM events WHERE event_id = %s", (eid,)).fetchone()
+    insert_event(scratch, eid)
+    fails(scratch, psycopg.errors.RestrictViolation, "append-only", statement, (eid,))
+    row = scratch.execute("SELECT amount FROM events WHERE event_id = %s", (eid,)).fetchone()
     assert row == (1250,)
 
 
@@ -48,18 +64,16 @@ def test_events_reject_update_and_delete(conn, statement):
     "UPDATE applications SET amount = 1 WHERE event_id = %s",
     "DELETE FROM applications WHERE event_id = %s",
 ])
-def test_applications_reject_update_and_delete(conn, statement):
+def test_applications_reject_update_and_delete(scratch, statement):
     eid = uid("e")
-    insert_event(conn, eid)
-    insert_application(conn, eid)
-    with pytest.raises(psycopg.errors.RestrictViolation, match="append-only"):
-        conn.execute(statement, (eid,))
+    insert_event(scratch, eid)
+    insert_application(scratch, eid)
+    fails(scratch, psycopg.errors.RestrictViolation, "append-only", statement, (eid,))
 
 
 @pytest.mark.parametrize("table", ["events", "applications"])
-def test_log_rejects_truncate(conn, table):
-    with pytest.raises(psycopg.errors.RestrictViolation, match="append-only"):
-        conn.execute(f"TRUNCATE {table} CASCADE")
+def test_log_rejects_truncate(scratch, table):
+    fails(scratch, psycopg.errors.RestrictViolation, "append-only", f"TRUNCATE {table} CASCADE")
 
 
 # ---------- closed-day guard ----------
@@ -87,40 +101,39 @@ def net_sales(conn, store: str) -> int:
     "UPDATE totals SET returns = returns + 1 WHERE store_id = %s",
     "UPDATE totals SET voids = voids + 1 WHERE store_id = %s",
 ])
-def test_closed_day_net_sales_cannot_change(conn, statement):
-    store = make_closed_day(conn, 1000)
-    with pytest.raises(psycopg.errors.RestrictViolation, match="is closed"):
-        conn.execute(statement, (store,))
-    assert net_sales(conn, store) == 1000
+def test_closed_day_net_sales_cannot_change(scratch, statement):
+    store = make_closed_day(scratch, 1000)
+    fails(scratch, psycopg.errors.RestrictViolation, "is closed", statement, (store,))
+    assert net_sales(scratch, store) == 1000
 
 
-def test_closed_day_cannot_be_reinserted_with_a_different_total(conn):
-    store = make_closed_day(conn, 1000)
+def test_closed_day_cannot_be_reinserted_with_a_different_total(scratch):
+    store = make_closed_day(scratch, 1000)
     with pytest.raises(psycopg.errors.RestrictViolation, match="is closed"):
-        with conn.transaction():
-            conn.execute("DELETE FROM totals WHERE store_id = %s", (store,))
-            conn.execute(
+        with scratch.transaction():
+            scratch.execute("DELETE FROM totals WHERE store_id = %s", (store,))
+            scratch.execute(
                 "INSERT INTO totals (store_id, day, sales) VALUES (%s, '2026-01-05', 999)",
                 (store,),
             )
-    assert net_sales(conn, store) == 1000
+    assert net_sales(scratch, store) == 1000
 
 
-def test_rebuild_may_delete_and_refill_a_closed_day_with_the_same_total(conn):
-    store = make_closed_day(conn, 1000)
-    with conn.transaction():
-        conn.execute("DELETE FROM totals WHERE store_id = %s", (store,))
-        conn.execute(
+def test_rebuild_may_delete_and_refill_a_closed_day_with_the_same_total(scratch):
+    store = make_closed_day(scratch, 1000)
+    with scratch.transaction():
+        scratch.execute("DELETE FROM totals WHERE store_id = %s", (store,))
+        scratch.execute(
             "INSERT INTO totals (store_id, day, sales, returns) VALUES (%s, '2026-01-05', 1200, 200)",
             (store,),
         )
-    assert net_sales(conn, store) == 1000
+    assert net_sales(scratch, store) == 1000
 
 
-def test_tender_on_closed_day_is_not_part_of_the_frozen_total(conn):
-    store = make_closed_day(conn, 1000)
-    conn.execute("UPDATE totals SET giftcard_tender = 300 WHERE store_id = %s", (store,))
-    assert net_sales(conn, store) == 1000
+def test_tender_on_closed_day_is_not_part_of_the_frozen_total(scratch):
+    store = make_closed_day(scratch, 1000)
+    scratch.execute("UPDATE totals SET giftcard_tender = 300 WHERE store_id = %s", (store,))
+    assert net_sales(scratch, store) == 1000
 
 
 @pytest.mark.parametrize("statement", [
@@ -128,21 +141,19 @@ def test_tender_on_closed_day_is_not_part_of_the_frozen_total(conn):
     "UPDATE store_days SET closed_total = 5 WHERE store_id = %s",
     "DELETE FROM store_days WHERE store_id = %s",
 ])
-def test_closed_store_day_cannot_be_reopened_or_changed(conn, statement):
-    store = make_closed_day(conn, 1000)
-    with pytest.raises(psycopg.errors.RestrictViolation, match="is closed"):
-        conn.execute(statement, (store,))
+def test_closed_store_day_cannot_be_reopened_or_changed(scratch, statement):
+    store = make_closed_day(scratch, 1000)
+    fails(scratch, psycopg.errors.RestrictViolation, "is closed", statement, (store,))
 
 
-def test_net_sales_is_always_sales_minus_returns_minus_voids(conn):
+def test_net_sales_is_always_sales_minus_returns_minus_voids(scratch):
     store = uid("store")
-    conn.execute(
+    scratch.execute(
         "INSERT INTO totals (store_id, day, sales, returns, voids) VALUES (%s, '2026-01-05', 1000, 300, 200)",
         (store,),
     )
-    assert net_sales(conn, store) == 500
-    with pytest.raises(psycopg.errors.GeneratedAlways):
-        conn.execute("UPDATE totals SET net_sales = 1 WHERE store_id = %s", (store,))
+    assert net_sales(scratch, store) == 500
+    fails(scratch, psycopg.errors.GeneratedAlways, "", "UPDATE totals SET net_sales = 1 WHERE store_id = %s", (store,))
 
 
 # ---------- connection timeouts ----------
