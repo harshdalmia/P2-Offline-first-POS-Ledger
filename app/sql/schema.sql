@@ -220,6 +220,29 @@ CREATE TABLE loyalty_accounts (
 );
 CREATE INDEX loyalty_in_debt ON loyalty_accounts (account_id) WHERE debt > 0;
 
+-- Audit log of the negative-balance policy acting: when an upload opened, changed or
+-- cleared a debt, and when an online burn was refused because the account was in debt.
+-- History in arrival order (like applications), so append-only and never rebuilt; the
+-- debt flag itself is the generated column above, from the final balance only.
+CREATE TABLE loyalty_policy_log (
+    id              bigserial   PRIMARY KEY,
+    account_id      text        NOT NULL,
+    action          text        NOT NULL CHECK (action IN
+                        ('debt_opened', 'debt_changed', 'debt_cleared', 'online_burn_refused')),
+    balance_before  bigint      NOT NULL,
+    balance_after   bigint      NOT NULL,
+    points          bigint,                       -- the refused burn, for online_burn_refused
+    event_ids       text[]      NOT NULL DEFAULT '{}',  -- the entries that moved the balance
+    logged_at       timestamptz NOT NULL
+);
+CREATE INDEX loyalty_policy_log_account ON loyalty_policy_log (account_id, id);
+CREATE TRIGGER loyalty_policy_log_append_only
+    BEFORE UPDATE OR DELETE ON loyalty_policy_log
+    FOR EACH ROW EXECUTE FUNCTION reject_change();
+CREATE TRIGGER loyalty_policy_log_no_truncate
+    BEFORE TRUNCATE ON loyalty_policy_log
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_change();
+
 CREATE TABLE loyalty_entries (
     entry_id    text   PRIMARY KEY REFERENCES events (event_id),  -- the event_id
     account_id  text   NOT NULL,

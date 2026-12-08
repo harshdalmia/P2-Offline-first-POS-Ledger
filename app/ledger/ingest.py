@@ -111,7 +111,7 @@ def _apply(conn: psycopg.Connection, new: list[Event], now: datetime) -> None:
         redemptions=[e for e in new if e.type == "giftcard_redeem"],
         voided_sales=[s.sale_id for s in sales.values() if s.voided],
     )
-    loyalty.book_offline(conn, [e for e in new if e.type in LOYALTY])
+    loyalty.book_offline(conn, [e for e in new if e.type in LOYALTY], now)
 
 
 def _record_rejected(conn: psycopg.Connection, rejected: list[tuple[Event, str]], now: datetime) -> None:

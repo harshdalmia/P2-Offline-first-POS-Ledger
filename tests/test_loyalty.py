@@ -3,6 +3,7 @@ import itertools
 import random
 from concurrent.futures import ThreadPoolExecutor
 
+import psycopg
 import pytest
 
 from conftest import BASE_URL, http, post_batch, run_together, uid
@@ -26,6 +27,10 @@ def account(account_id: str) -> dict:
     return http.get(f"{BASE_URL}/loyalty/{account_id}").json()
 
 
+def policy_log(account_id: str) -> list[dict]:
+    return http.get(f"{BASE_URL}/loyalty/{account_id}/policy-log").json()["log"]
+
+
 def in_debt() -> dict[str, int]:
     return {a["account_id"]: a["debt"] for a in http.get(f"{BASE_URL}/loyalty/negative").json()["accounts"]}
 
@@ -42,8 +47,12 @@ def test_two_offline_burns_converge_to_minus_100_in_every_order():
             assert post_batch([events[i]]).status_code == 200
             assert post_batch([events[i]]).status_code == 200
         view = account(acct)
-        finals.add((view["balance"], view["debt"], in_debt().get(acct)))
-    assert finals == {(-100, 100, 100)}
+        log = policy_log(acct)
+        finals.add((view["balance"], view["debt"], in_debt().get(acct),
+                    log[0]["action"], log[-1]["balance_after"]))
+    # The flag is the same in every order; the log is the history of how it got there,
+    # and always starts with the debt being opened and ends at the final balance.
+    assert finals == {(-100, 100, 100, "debt_opened", -100)}
 
 
 def test_twenty_concurrent_online_burns_of_300_on_500_points_exactly_one_succeeds():
@@ -102,6 +111,9 @@ def test_randomized_mixed_run_balances_equal_the_sum_of_entries(conn):
         assert view["debt"] == max(0, -expected[a]) and (a in debts) == (expected[a] < 0)
         entries = conn.execute("SELECT sum(points) FROM loyalty_entries WHERE account_id = %s", (a,)).fetchone()[0]
         assert entries == expected[a]
+        debt_rows = [r for r in policy_log(a) if r["action"] != "online_burn_refused"]
+        last_debt = max(0, -debt_rows[-1]["balance_after"]) if debt_rows else 0
+        assert last_debt == view["debt"]                   # every change in debt was logged
 
 
 def test_loyalty_read_models_rebuild_exactly(app_pool):
@@ -128,3 +140,37 @@ def test_invalid_loyalty_event_is_rejected(change):
 def test_unknown_account_is_404():
     assert http.get(f"{BASE_URL}/loyalty/{uid('acct')}").status_code == 404
     assert burn_online(uid("acct"), 10).status_code == 404
+
+
+# ---------- the policy log ----------
+
+def test_policy_log_records_opening_refusal_and_clearing_of_a_debt():
+    acct = uid("acct")
+    earn500, burn_x, burn_y = earn(acct, 500), burn(acct, 300, "store-X"), burn(acct, 300, "store-Y")
+    post_batch([earn500, burn_x])                         # 200: no debt, nothing logged
+    assert policy_log(acct) == []
+    post_batch([burn_y])                                  # -100: debt opened
+    post_batch([burn_y])                                  # duplicate: nothing new
+    refused = burn_online(acct, 50)
+    assert (refused.status_code, refused.json()["error"]) == (409, "declined_in_debt")
+    post_batch([earn(acct, 30)])                          # -70: debt changed
+    post_batch([earn(acct, 170)])                         # 100: debt cleared
+    assert burn_online(acct, 500).json()["error"] == "declined"   # short, not in debt: not a policy act
+
+    log = [(r["action"], r["balance_before"], r["balance_after"], r["points"]) for r in policy_log(acct)]
+    assert log == [
+        ("debt_opened", 200, -100, None),
+        ("online_burn_refused", -100, -100, 50),
+        ("debt_changed", -100, -70, None),
+        ("debt_cleared", -70, 100, None),
+    ]
+    assert policy_log(acct)[0]["event_ids"] == [burn_y["event_id"]]
+
+
+def test_policy_log_is_append_only(conn):
+    acct = uid("acct")
+    post_batch([burn(acct, 10)])
+    with pytest.raises(psycopg.errors.RestrictViolation):
+        conn.execute("UPDATE loyalty_policy_log SET balance_after = 0 WHERE account_id = %s", (acct,))
+    with pytest.raises(psycopg.errors.RestrictViolation):
+        conn.execute("DELETE FROM loyalty_policy_log WHERE account_id = %s", (acct,))

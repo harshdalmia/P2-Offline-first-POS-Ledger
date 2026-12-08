@@ -149,6 +149,11 @@ def get_account(account_id: str):
     return loyalty.account(account_id)
 
 
+@app.get("/loyalty/{account_id}/policy-log")
+def get_policy_log(account_id: str):
+    return {"log": loyalty.policy_log(account_id)}
+
+
 @app.post("/loyalty/{account_id}/burn")
 def burn_points(account_id: str, body: BurnIn):
     return loyalty.burn_online(account_id, body.store_id, body.points)

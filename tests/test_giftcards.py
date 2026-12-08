@@ -6,7 +6,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
-import pytest
 
 from conftest import BASE_URL, http, post_batch, run_together, sale, set_clock, uid, void
 from ledger import giftcards, rebuild
