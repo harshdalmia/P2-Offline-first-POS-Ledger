@@ -1,0 +1,1 @@
+-- Schema is added in Step 1.
