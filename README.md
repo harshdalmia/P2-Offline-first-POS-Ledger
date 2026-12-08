@@ -110,6 +110,21 @@ nginx/        load balancer config
   - `GET /totals?store_id=A&store_id=B`: all totals, or those stores, with close status.
   - `GET /stores/{store}/days/{day}`: one store-day.
   - `GET /stores/{store}/adjustments`: late effects and the closed day each one belongs to.
+- Gift cards:
+  - `POST /giftcards`: issue, written as a `giftcard_issue` event; idempotent.
+  - `POST /giftcards/{card}/redeem`: exact online redemption (409 `declined` if
+    balance − escrow is short).
+  - `POST /giftcards/{card}/leases`: offline allowance for one of the card's last 3 stores.
+  - `POST /leases/{id}/settle`: release unused escrow, after uploading.
+  - `GET /giftcards/{card}` and `GET /giftcards/overspent`.
+
+  Offline spending arrives as `giftcard_redeem` events in batches. A void of a sale
+  paid by gift card restores the card exactly once.
+- Loyalty: `loyalty_earn` and `loyalty_burn` events (`account_id`, integer `points`)
+  from terminals always apply.
+  - `POST /loyalty/{account}/burn`: exact online burn (409 if the balance is short).
+  - `GET /loyalty/{account}`: balance and debt.
+  - `GET /loyalty/negative`: accounts in debt.
 - Rebuild, run inside a replica:
   ```sh
   docker compose exec app1 python -m ledger.rebuild --check     # compare live totals with a rebuild
@@ -121,8 +136,6 @@ nginx/        load balancer config
 changing `schema.sql`, run `docker compose down -v` (or `make reset`) and start again.
 
 **Not built yet**
-- Gift cards (Step 6)
-- Loyalty (Step 7)
 - Crash and stall safety (Step 8)
 - Harness (Step 9)
 
@@ -427,3 +440,126 @@ moves the test clock, and checks the same rule as before:
   command line.
 - After the full suite, inside a replica: `--check` reports `ok` over 534 rows, and
   `--rebuild` gives the identical SHA-256.
+
+### Step 6: Gift cards
+
+**Built**
+- `giftcards.py`: issue, online redemption, leases, settlement, offline redemption
+  and void restore.
+- `events.py`: the event model and log writes, shared by ingest and online actions.
+- The rebuild now also covers `card_entries` and `cards`.
+
+**How the overspend bound works**
+
+A lease gives one holder (the store, or a terminal with `GC_LEASE_HOLDER=terminal`)
+an offline allowance for one card, `escrow + overcommit`.
+- `escrow = min(GC_ESCROW, balance − escrow already reserved)`, so Σ escrow ≤ the money.
+- `overcommit = min(H // GC_LEASE_STORES, H − Σ active overcommit)`, so Σ overcommit ≤ H,
+  even with more holders than 3.
+
+Both are decided under the card's row lock. Online redemption is one conditional
+update that can spend only `balance − escrow`.
+
+So online ≤ B − Σ escrow, offline ≤ Σ escrow + Σ overcommit, and total ≤ B + H:
+**overspend ≤ H per card.**
+
+Terminal rule while offline: spend only under an active lease, and at most its
+allowance. Upload, then settle.
+
+**Decisions**
+- **Online redemption is one statement:**
+  `UPDATE cards SET balance = balance - x WHERE card_id = ? AND balance - escrow >= x`.
+  Under READ COMMITTED, a second concurrent redemption waits for the row, then re-checks
+  the condition against the committed balance, so two redemptions can never both pass.
+- **Offline redemptions always apply.** The goods are gone, so a redemption is never
+  rejected. The overspend flag is a generated column, `GREATEST(-balance, 0)`: it
+  depends only on the final balance, so it is the same in every arrival order, and
+  nothing has to remember to set it.
+- **Exactly-once card effects come from entry IDs.** `card_entries` uses the event ID,
+  or `<redemption_id>:restore`. Balances move only by entries the insert reports as
+  new, so a duplicate or second restore changes nothing.
+- **Void restore works in any order.** A redemption carries `ref_sale` and so locks that
+  sale's `sale_keys` row, like returns and voids. When the first void applies, every
+  redemption of that sale is restored; a redemption arriving after the void is restored
+  at once.
+- **Gift-card tender stays on the day it was taken.** A restore puts money back on the
+  card; it does not reverse the tender in totals.
+- **New lock level: gift-card rows.** The design's lock order had no place for card
+  rows, but a batch can touch several cards. Card rows are now level 4, sorted, after
+  stores, and before loyalty accounts. The online conditional update also takes its
+  card row after the store lock.
+- **Leases go to the card's last 3 distinct stores** (by most recent issue or redeem).
+  One active lease per holder; asking again returns the same lease.
+- **Issue is idempotent** on `issue:<card_id>`. Re-issuing with a different amount or
+  store gets `409`.
+- **`card_entries` has no `created_at`.** A rebuild could not reproduce it.
+- **Card rebuild comes from the log.** Entries are derived from `events` plus void
+  applications, and `cards.escrow` from active leases.
+- **`events.py` is shared.** Online actions write events too, and putting the model in
+  one module avoids an `ingest` ↔ `giftcards` import cycle.
+
+**Tested** (`tests/test_giftcards.py`)
+- Two concurrent $20 online redemptions on a $30 card, 10 times: exactly one succeeds
+  each time, leaving $10. Forty concurrent redemptions of 100 on a 1,000 card: exactly
+  10 succeed, and the balance never goes below 0.
+- An online redemption is a `source = online` event and counts as tender, not sales.
+- Worked example: $25 offline at each of two stores on a $30 card, each upload sent
+  twice. The spend applies once and the card shows a $20 overspend on `/giftcards/overspent`.
+- Leases: the store used longest ago is `not_eligible`; three leases of 833 each
+  (≤ H); the same holder gets the same lease back. With terminal holders, five leases at
+  one store get 833 + 833 + 833 + 1 + 0, exactly H.
+- Escrow (`GC_ESCROW=1000`, in-process): online cannot spend the reserved 1,000; a
+  double settle releases it once.
+- **Randomized bound:** 40 cards, each last used at 2–5 stores (at most 3 get leases).
+  Leased stores spend up to their allowance offline while 320 online redemptions drain
+  the same cards concurrently. The stores upload twice, then settle. Every card has
+  overspend ≤ H and escrow 0, and every card below zero is on the overspent list. Cards
+  really did go below zero: the largest overspend seen was 2,484 (H = 2,500).
+- Void restore: sale, gift-card redemption, and two voids in all 24 orders, each upload
+  sent twice. The card always ends at its starting balance, with exactly one restore
+  entry, net sales 0 and tender 1,500. A split-tender void (two cards, void parked
+  before its sale) restores both cards.
+- Terminals cannot send `giftcard_issue`. Card read models rebuild exactly. After the
+  full suite the rebuild check is clean across totals, card entries and cards.
+
+### Step 7: Loyalty
+
+**Built**
+- `loyalty.py`: offline earns and burns from batches, exact online burn, accounts in debt.
+- Account rows as lock level 5.
+- Loyalty read models in the rebuild.
+- `errors.py`: one `Rejected(status, code)` exception for gift cards and loyalty.
+
+**Decisions**
+- **Convergence: the balance is a sum of entries.** Each event adds one entry keyed by
+  its `event_id`, inserted with `ON CONFLICT DO NOTHING`. The balance moves only by
+  entries that were new, in the same transaction. Addition does not care about order,
+  so every arrival order, with any number of duplicates, reaches the same balance.
+  This is an ordered-log-per-account scheme, where order happens not to matter.
+- **Negative-balance policy:**
+  - Offline burns are always accepted; the customer already has the reward.
+  - A balance below zero is a debt, `loyalty_accounts.debt = GREATEST(-balance, 0)`, a
+    generated column. It is derived from the final balance only, so the flag is the
+    same in every order: an order like burn, burn, earn passes through -600 but is
+    flagged at -100.
+  - Later earns pay the debt off first, since they simply add.
+  - Online burns are one conditional update (`balance >= points`), so they are refused
+    while the balance is short and can never deepen a debt.
+- **Online burns are events too** (`source = online`, server-generated ID), so the
+  loyalty read models rebuild from the log alone.
+- **`loyalty_entries` has no `created_at`.** A rebuild could not reproduce it.
+
+**Tested** (`tests/test_loyalty.py`)
+- Worked example: 500 points, burns of 300 at store X and 300 at store Y, in all 6 upload
+  orders, each upload sent twice. Every order ends at -100 with a debt of 100, listed on
+  `/loyalty/negative`.
+- 20 concurrent online burns of 300 on 500 points: exactly one succeeds, leaving 200.
+- In debt, an online burn of 50 is refused. An earn of 300 pays the debt and leaves 200,
+  then the account leaves the debt list and an online burn of 150 succeeds.
+- Randomized mixed run: 30 accounts, each opened with an earn, then 360 offline earns and
+  burns from 6 stores in shuffled batches, each batch uploaded twice, racing 120 online
+  burns. Every balance equals an independently computed sum: each offline event once,
+  plus the online burns that succeeded. Every account below zero, and only those, is in
+  debt, and the run really drives some accounts into debt.
+- Loyalty read models rebuild exactly. Floats, zero points, money fields on loyalty
+  events, and a missing account get `422`. An unknown account gets `404`.

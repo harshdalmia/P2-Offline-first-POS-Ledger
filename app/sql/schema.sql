@@ -27,6 +27,8 @@ CREATE TABLE events (
     payload_hash  text        NOT NULL    -- SHA-256 of the canonical payload
 );
 CREATE INDEX events_ref_sale ON events (ref_sale) WHERE ref_sale IS NOT NULL;
+CREATE INDEX events_card ON events (card_id) WHERE card_id IS NOT NULL;
+CREATE INDEX events_account ON events (account_id) WHERE account_id IS NOT NULL;
 
 -- The booking decision for each event that affects store totals.
 -- Recorded once, when the effect is applied; a rebuild reads it and never recomputes it.
@@ -136,7 +138,8 @@ CREATE TRIGGER store_days_closed_guard
 CREATE TABLE leases (
     lease_id     bigserial   PRIMARY KEY,
     card_id      text        NOT NULL,
-    holder       text        NOT NULL,
+    store_id     text        NOT NULL,        -- the store the holder belongs to
+    holder       text        NOT NULL,        -- the store, or a terminal (GC_LEASE_HOLDER)
     escrow       bigint      NOT NULL CHECK (escrow >= 0),
     overcommit   bigint      NOT NULL CHECK (overcommit >= 0),
     status       text        NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'settled')),
@@ -144,6 +147,7 @@ CREATE TABLE leases (
     settled_at   timestamptz
 );
 CREATE UNIQUE INDEX leases_one_active ON leases (card_id, holder) WHERE status = 'active';
+CREATE INDEX leases_active_card ON leases (card_id) WHERE status = 'active';
 
 -- ===================================================================
 -- Read models: rebuilt from the log
@@ -188,31 +192,38 @@ CREATE TRIGGER totals_closed_day_guard
 -- kept here so online redemption is one conditional update on one row.
 CREATE TABLE cards (
     card_id     text   PRIMARY KEY,
-    balance     bigint NOT NULL,
+    balance     bigint NOT NULL DEFAULT 0,
     escrow      bigint NOT NULL DEFAULT 0 CHECK (escrow >= 0),
-    overspend   bigint NOT NULL DEFAULT 0 CHECK (overspend >= 0)  -- flagged amount spent beyond the balance
+    -- The overspend flag: how far offline spending took the card below zero. Derived
+    -- from the final balance only, so it is the same in every arrival order.
+    overspend   bigint GENERATED ALWAYS AS (GREATEST(-balance, 0)) STORED
 );
+CREATE INDEX cards_overspent ON cards (card_id) WHERE overspend > 0;
 
 CREATE TABLE card_entries (
     entry_id    text        PRIMARY KEY,  -- event_id, or <redemption_id>:restore
     card_id     text        NOT NULL,
     event_id    text        NOT NULL REFERENCES events (event_id),
-    amount      bigint      NOT NULL,     -- signed: + issue/restore, - redemption
-    created_at  timestamptz NOT NULL
+    amount      bigint      NOT NULL      -- signed: + issue/restore, - redemption
 );
 CREATE INDEX card_entries_card ON card_entries (card_id);
 
 -- Loyalty. balance = sum of loyalty_entries, updated in the same transaction.
+-- Negative-balance policy: offline burns are always accepted, so a balance may go
+-- below zero. The debt is flagged here, derived from the final balance only (never
+-- from an intermediate state), so it is the same in every arrival order. Later earns
+-- pay it off first; online burns are refused while balance < points.
 CREATE TABLE loyalty_accounts (
     account_id  text   PRIMARY KEY,
-    balance     bigint NOT NULL DEFAULT 0
+    balance     bigint NOT NULL DEFAULT 0,
+    debt        bigint GENERATED ALWAYS AS (GREATEST(-balance, 0)) STORED
 );
+CREATE INDEX loyalty_in_debt ON loyalty_accounts (account_id) WHERE debt > 0;
 
 CREATE TABLE loyalty_entries (
-    entry_id    text        PRIMARY KEY,  -- the event_id
-    account_id  text        NOT NULL,
-    points      bigint      NOT NULL,     -- signed: + earn, - burn
-    created_at  timestamptz NOT NULL
+    entry_id    text   PRIMARY KEY REFERENCES events (event_id),  -- the event_id
+    account_id  text   NOT NULL,
+    points      bigint NOT NULL                                   -- signed: + earn, - burn
 );
 CREATE INDEX loyalty_entries_account ON loyalty_entries (account_id);
 

@@ -114,7 +114,7 @@ def test_check_detects_a_corrupted_read_model_and_rebuild_repairs_it(conn, app_p
 
     broken = rebuild.check()
     assert not broken["ok"]
-    assert any(m[0] == store for m in broken["mismatches"])
+    assert any(m[0] == store for m in broken["mismatches"]["totals"])
 
     rebuild.drop_and_rebuild()
     assert rebuild.check()["ok"]

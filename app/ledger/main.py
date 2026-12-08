@@ -6,9 +6,10 @@ import psycopg
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from psycopg_pool import PoolTimeout
-from pydantic import AwareDatetime, BaseModel
+from pydantic import AwareDatetime, BaseModel, Field, StrictInt
 
-from . import clock, db, ingest, jobs, queries
+from . import clock, db, giftcards, ingest, jobs, loyalty, queries
+from .errors import Rejected
 from .config import settings
 
 
@@ -50,6 +51,11 @@ async def _db_unavailable(_req: Request, _exc: Exception):
     return _retry_later("database_unavailable")
 
 
+@app.exception_handler(Rejected)
+async def _rejected(_req: Request, exc: Rejected):
+    return JSONResponse(status_code=exc.status, content={"error": exc.code})
+
+
 @app.post("/batches")
 def post_batch(batch: ingest.Batch):
     if len(batch.events) > settings.batch_max_events:
@@ -76,6 +82,76 @@ def get_store_day(store_id: str, day: date):
 @app.get("/stores/{store_id}/adjustments")
 def get_adjustments(store_id: str):
     return {"adjustments": queries.adjustments(store_id)}
+
+
+# ---------- gift cards ----------
+
+class IssueIn(BaseModel):
+    card_id: str = Field(min_length=1, max_length=64)
+    store_id: str = Field(min_length=1, max_length=64)
+    amount: StrictInt = Field(gt=0)
+
+
+class RedeemIn(BaseModel):
+    store_id: str = Field(min_length=1, max_length=64)
+    amount: StrictInt = Field(gt=0)
+
+
+class LeaseIn(BaseModel):
+    store_id: str = Field(min_length=1, max_length=64)
+    terminal_id: str | None = Field(default=None, max_length=64)
+
+
+@app.post("/giftcards", status_code=201)
+def issue_card(body: IssueIn):
+    return giftcards.issue(body.card_id, body.store_id, body.amount)
+
+
+@app.get("/giftcards/overspent")          # before /giftcards/{card_id}, so it is not read as a card ID
+def overspent_cards():
+    return {"cards": giftcards.overspent()}
+
+
+@app.get("/giftcards/{card_id}")
+def get_card(card_id: str):
+    return giftcards.card(card_id)
+
+
+@app.post("/giftcards/{card_id}/redeem")
+def redeem_card(card_id: str, body: RedeemIn):
+    return giftcards.redeem_online(card_id, body.store_id, body.amount)
+
+
+@app.post("/giftcards/{card_id}/leases", status_code=201)
+def grant_lease(card_id: str, body: LeaseIn):
+    return giftcards.grant_lease(card_id, body.store_id, body.terminal_id)
+
+
+@app.post("/leases/{lease_id}/settle")
+def settle_lease(lease_id: int):
+    return giftcards.settle_lease(lease_id)
+
+
+# ---------- loyalty ----------
+
+class BurnIn(BaseModel):
+    store_id: str = Field(min_length=1, max_length=64)
+    points: StrictInt = Field(gt=0)
+
+
+@app.get("/loyalty/negative")               # before /loyalty/{account_id}
+def accounts_in_debt():
+    return {"accounts": loyalty.in_debt()}
+
+
+@app.get("/loyalty/{account_id}")
+def get_account(account_id: str):
+    return loyalty.account(account_id)
+
+
+@app.post("/loyalty/{account_id}/burn")
+def burn_points(account_id: str, body: BurnIn):
+    return loyalty.burn_online(account_id, body.store_id, body.points)
 
 
 @app.get("/health")

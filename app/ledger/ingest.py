@@ -10,60 +10,31 @@ Exactly-once effects on top of at-least-once delivery:
 - The whole batch commits or rolls back together, so a query never sees half a batch
   and a terminal that retries after a failure gets "duplicate" for what did commit.
 """
-import hashlib
-import json
 from datetime import datetime
 from typing import Literal
 
 import psycopg
 from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from . import booking, clock, db, locks
+from . import booking, clock, db, events as eventlog, giftcards, locks, loyalty
+from .events import LOYALTY, ONLINE_ONLY, Event
 
 Status = Literal["applied", "duplicate", "conflict"]
-
-
-class Event(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    event_id: str = Field(min_length=1, max_length=128)
-    type: Literal["sale", "return", "void"]
-    store_id: str = Field(min_length=1, max_length=64)
-    terminal_id: str | None = Field(default=None, max_length=64)
-    occurred_at: AwareDatetime                          # terminal clock, must carry a UTC offset
-    amount: StrictInt | None = Field(default=None, gt=0)  # minor units; floats are rejected
-    ref_sale: str | None = Field(default=None, min_length=1, max_length=128)
-
-    @model_validator(mode="after")
-    def _fields_match_type(self):
-        needs_amount = self.type in ("sale", "return")
-        needs_ref = self.type in ("return", "void")
-        if needs_amount != (self.amount is not None):
-            raise ValueError(f"{self.type}: amount is {'required' if needs_amount else 'not allowed'}")
-        if needs_ref != (self.ref_sale is not None):
-            raise ValueError(f"{self.type}: ref_sale is {'required' if needs_ref else 'not allowed'}")
-        if self.ref_sale == self.event_id:
-            raise ValueError("an event cannot reference itself")
-        return self
-
-    @property
-    def sale_id(self) -> str:
-        """The sale this event belongs to: its own ID for a sale, else the referenced sale."""
-        return self.event_id if self.type == "sale" else self.ref_sale
-
-    def canonical(self) -> dict:
-        return self.model_dump(mode="json", exclude_none=True)
-
-    def payload_hash(self) -> str:
-        text = json.dumps(self.canonical(), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        return hashlib.sha256(text.encode()).hexdigest()
 
 
 class Batch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     events: list[Event] = Field(min_length=1)
+
+    @field_validator("events")
+    @classmethod
+    def _terminal_types_only(cls, events: list[Event]) -> list[Event]:
+        for e in events:
+            if e.type in ONLINE_ONLY:
+                raise ValueError(f"{e.type} events are created online, not uploaded by terminals")
+        return events
 
 
 def ingest_batch(events: list[Event]) -> list[dict]:
@@ -75,10 +46,10 @@ def ingest_batch(events: list[Event]) -> list[dict]:
     unique = [events[i] for i in first.values()]
 
     with db.transaction() as conn:
-        locks.acquire(conn, {e.sale_id for e in unique}, lambda c: _stores_touched(c, unique))
+        locks.acquire(conn, {e.sale_id for e in unique if e.sale_id}, lambda c: _scope(c, unique))
         now = clock.now(conn)
-        inserted = _insert_new(conn, unique, [hashes[i] for i in first.values()], now)
-        known = _known_hashes(conn, [e.event_id for e in unique if e.event_id not in inserted])
+        inserted = eventlog.insert(conn, unique, now, source="terminal")
+        known = eventlog.known_hashes(conn, [e.event_id for e in unique if e.event_id not in inserted])
 
         statuses: list[Status] = []
         for i, e in enumerate(events):
@@ -94,74 +65,53 @@ def ingest_batch(events: list[Event]) -> list[dict]:
     return [{"event_id": e.event_id, "status": s} for e, s in zip(events, statuses)]
 
 
-def _stores_touched(conn: psycopg.Connection, events: list[Event]) -> set[str]:
-    """Every store this batch may write to. Runs while the sale_keys rows are locked.
+def _scope(conn: psycopg.Connection, events: list[Event]) -> locks.Scope:
+    """Every store and card this batch may write to. Runs while the sale_keys rows are locked.
 
-    Besides each event's own store: the stores of returns/voids parked for a sale in
-    this batch (released now), and the sale's store for a void (voids book there).
+    Stores: each event's own store; the stores of returns/voids parked for a sale in
+    this batch (released now); the sale's store for a void (voids book there).
+    Cards: each redemption's card; the cards of earlier redemptions that paid for a
+    sale in this batch (a void, now or released now, restores them).
+    Accounts: each loyalty event's account.
     """
     sale_ids = [e.event_id for e in events if e.type == "sale"]
     void_refs = [e.ref_sale for e in events if e.type == "void"]
-    rows = conn.execute(
+    stores = conn.execute(
         """SELECT store_id FROM parked WHERE ref_sale = ANY(%s)
            UNION
            SELECT store_id FROM sale_keys WHERE sale_id = ANY(%s) AND arrived""",
         (sale_ids, void_refs),
     ).fetchall()
-    return {e.store_id for e in events} | {r[0] for r in rows}
+    cards = conn.execute(
+        "SELECT DISTINCT card_id FROM events WHERE type = 'giftcard_redeem' AND ref_sale = ANY(%s)",
+        (sale_ids + void_refs,),
+    ).fetchall()
+    return locks.Scope(
+        stores={e.store_id for e in events} | {r[0] for r in stores},
+        cards={e.card_id for e in events if e.card_id} | {r[0] for r in cards},
+        accounts={e.account_id for e in events if e.account_id},
+    )
 
 
 def _apply(conn: psycopg.Connection, new: list[Event], now: datetime) -> None:
     """Book new events, release what their sales unblock, and park the rest."""
     if not new:
         return
-    sales = _load_sales(conn, {e.sale_id for e in new})
+    sales = _load_sales(conn, {e.sale_id for e in new if e.sale_id})
     arriving = [e.event_id for e in new if e.type == "sale"]
     released, received_at = _release_parked(conn, arriving)
     received_at.update({e.event_id: now for e in new})
-    effects, still_parked = booking.resolve(sales, new + released, received_at)
+    money = [e for e in new if e.type not in LOYALTY]
+    effects, still_parked = booking.resolve(sales, money + released, received_at)
     _park(conn, still_parked, now)
     _save_sales(conn, sales.values())
     booking.post(conn, effects, now)
-
-
-def _insert_new(conn: psycopg.Connection, events: list[Event], hashes: list[str], now: datetime) -> set[str]:
-    """Insert all events in one statement; return the IDs that were new."""
-    rows = conn.execute(
-        """INSERT INTO events (event_id, type, source, store_id, terminal_id, occurred_at,
-                               received_at, amount, ref_sale, payload, payload_hash)
-           SELECT e.event_id, e.type, 'terminal', e.store_id, e.terminal_id, e.occurred_at,
-                  %s, e.amount, e.ref_sale, e.payload, e.payload_hash
-           FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::timestamptz[],
-                       %s::bigint[], %s::text[], %s::jsonb[], %s::text[])
-                AS e(event_id, type, store_id, terminal_id, occurred_at, amount, ref_sale,
-                     payload, payload_hash)
-           ORDER BY e.event_id
-           ON CONFLICT (event_id) DO NOTHING
-           RETURNING event_id""",
-        (
-            now,
-            [e.event_id for e in events],
-            [e.type for e in events],
-            [e.store_id for e in events],
-            [e.terminal_id for e in events],
-            [e.occurred_at for e in events],
-            [e.amount for e in events],
-            [e.ref_sale for e in events],
-            [Jsonb(e.canonical()) for e in events],
-            hashes,
-        ),
-    ).fetchall()
-    return {r[0] for r in rows}
-
-
-def _known_hashes(conn: psycopg.Connection, event_ids: list[str]) -> dict[str, str]:
-    if not event_ids:
-        return {}
-    rows = conn.execute(
-        "SELECT event_id, payload_hash FROM events WHERE event_id = ANY(%s)", (event_ids,)
-    ).fetchall()
-    return dict(rows)
+    giftcards.book_offline(
+        conn,
+        redemptions=[e for e in new if e.type == "giftcard_redeem"],
+        voided_sales=[s.sale_id for s in sales.values() if s.voided],
+    )
+    loyalty.book_offline(conn, [e for e in new if e.type in LOYALTY])
 
 
 def _record_rejected(conn: psycopg.Connection, rejected: list[tuple[Event, str]], now: datetime) -> None:

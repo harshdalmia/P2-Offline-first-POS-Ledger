@@ -22,7 +22,7 @@ import psycopg
 from .config import settings
 
 if TYPE_CHECKING:
-    from .ingest import Event
+    from .events import Event
 
 STORE_TZ = ZoneInfo(settings.store_timezone)
 CUTOFF = timedelta(hours=settings.day_cutoff_hour)
@@ -81,6 +81,8 @@ def resolve(
     - return: the return's amount on the return's own store and business day.
     - void: the first void cancels the full sale amount on the sale's store and day;
       any later void is recorded with zero effect and note duplicate_void.
+    - giftcard_redeem: gift-card tender on its own store and day (not part of net
+      sales). Its effect on the card is booked by giftcards.book_offline.
 
     Sales are resolved first, so a return or void in the same batch as its sale
     applies at once. The final totals do not depend on arrival order: every return
@@ -94,6 +96,10 @@ def resolve(
             s = sales[e.event_id]
             s.arrived, s.store_id, s.day, s.amount = True, e.store_id, day, e.amount
             effects.append(Effect(e.event_id, s.store_id, day, "sale", e.amount, note))
+            continue
+        if e.type == "giftcard_redeem":
+            # Tender, never parked: the spend happened whether or not its sale is here yet.
+            effects.append(Effect(e.event_id, e.store_id, day, "giftcard_tender", e.amount, note))
             continue
         s = sales[e.ref_sale]
         if not s.arrived:

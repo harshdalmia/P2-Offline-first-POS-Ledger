@@ -126,7 +126,7 @@ def test_one_day_closed_by_many_closers_at_once_is_closed_exactly_once(conn, app
 
     def close():
         with db.transaction() as c:
-            locks.acquire(c, set(), lambda _: {store})
+            locks.acquire(c, set(), lambda _: locks.Scope(stores={store}))
             return booking.close_day(c, store, MON, clock.now(c))
 
     results = run_together([close] * 8)

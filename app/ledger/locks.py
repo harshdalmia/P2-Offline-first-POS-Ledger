@@ -4,7 +4,10 @@ Order (each class sorted, classes always in this sequence):
   1. rebuild lock: shared for normal work, exclusive for a full rebuild
   2. sale_keys rows, one per sale ID, upserted and locked sorted by sale_id
   3. store advisory locks, sorted by lock key
-  4. loyalty account rows, sorted (added with loyalty)
+  4. gift-card rows, sorted by card_id
+  5. loyalty account rows, sorted by account_id
+
+A transaction may skip levels, but never goes back to an earlier one.
 
 Because every transaction acquires locks in the same global order, no two
 transactions can wait on each other in a cycle, so deadlocks cannot form.
@@ -13,6 +16,7 @@ Advisory locks are transaction-scoped (pg_advisory_xact_lock*): they are release
 commit or rollback, including when Postgres ends a killed or idle session.
 """
 from collections.abc import Callable
+from dataclasses import dataclass, field
 
 import psycopg
 
@@ -21,23 +25,35 @@ REBUILD_NS = 1
 STORE_NS = 2
 
 
+@dataclass
+class Scope:
+    """What a write touches below the sale_keys level."""
+    stores: set[str] = field(default_factory=set)
+    cards: set[str] = field(default_factory=set)
+    accounts: set[str] = field(default_factory=set)
+
+
 def acquire(
     conn: psycopg.Connection,
     sale_ids: set[str],
-    stores_for: Callable[[psycopg.Connection], set[str]],
+    scope_for: Callable[[psycopg.Connection], Scope],
 ) -> None:
     """Take every lock a write needs, in the fixed order.
 
-    `stores_for` is called once the sale_keys rows are locked, because which stores a
-    batch touches depends on them (the store of a parked return that a sale releases,
-    the sale's store for a void). While those rows are locked, no other transaction can
-    park or release anything for these sales, so the answer cannot change under us.
+    `scope_for` is called once the sale_keys rows are locked, because what a batch
+    touches depends on them (the store of a parked return that a sale releases, the
+    sale's store for a void, the cards to restore when a sale is voided). While those
+    rows are locked, no other transaction can park, release or void anything for
+    these sales, so the answer cannot change under us.
     """
     conn.execute("SELECT pg_advisory_xact_lock_shared(%s, 0)", (REBUILD_NS,))
     sorted_ids = sorted(sale_ids)
     _ensure_sale_keys(conn, sorted_ids)
     _lock_sale_keys(conn, sorted_ids)
-    _lock_stores(conn, stores_for(conn))
+    scope = scope_for(conn)
+    _lock_stores(conn, scope.stores)
+    _lock_rows(conn, "cards", "card_id", sorted(scope.cards))
+    _lock_rows(conn, "loyalty_accounts", "account_id", sorted(scope.accounts))
 
 
 def lock_rebuild_exclusive(conn: psycopg.Connection) -> None:
@@ -78,3 +94,16 @@ def _lock_stores(conn: psycopg.Connection, store_ids: set[str]) -> None:
     ]
     for key in keys:
         conn.execute("SELECT pg_advisory_xact_lock(%s, %s)", (STORE_NS, key))
+
+
+def _lock_rows(conn: psycopg.Connection, table: str, key: str, ids: list[str]) -> None:
+    """Card and loyalty-account rows: create missing rows in sorted order, then lock them
+    sorted (the same pattern as sale_keys). `table` and `key` are fixed names, never input."""
+    if ids:
+        conn.execute(
+            f"""INSERT INTO {table} ({key})
+                SELECT k FROM unnest(%s::text[]) AS k ORDER BY k
+                ON CONFLICT ({key}) DO NOTHING""",
+            (ids,),
+        )
+        conn.execute(f"SELECT {key} FROM {table} WHERE {key} = ANY(%s) ORDER BY {key} FOR UPDATE", (ids,))

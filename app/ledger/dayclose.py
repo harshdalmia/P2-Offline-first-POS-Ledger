@@ -26,7 +26,7 @@ def close_due_days() -> int:
     closed = 0
     for store_id, day in due:
         with db.transaction() as conn:
-            locks.acquire(conn, set(), lambda c: {store_id})
+            locks.acquire(conn, set(), lambda c: locks.Scope(stores={store_id}))
             closed += booking.close_day(conn, store_id, day, clock.now(conn))
     return closed
 
@@ -52,7 +52,8 @@ def expire_parked() -> int:
     with db.transaction() as conn:
         # Same locks as ingest: the sale's row first, so a sale arriving right now either
         # released the return already or waits until we are done.
-        locks.acquire(conn, {ref for _, ref, _ in candidates}, lambda c: {store for _, _, store in candidates})
+        locks.acquire(conn, {ref for _, ref, _ in candidates},
+                      lambda c: locks.Scope(stores={store for _, _, store in candidates}))
         now = clock.now(conn)
         # Re-check under the locks: only rows that are still parked and still expired.
         returns, received_at = take_parked(
